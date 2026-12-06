@@ -140,6 +140,11 @@ class RegisterIn(BaseModel):
     email: str = Field(min_length=3)
     password: str = Field(min_length=8)
 
+def admin_user(user: User = Depends(current_user)) -> User:
+    if user.role != "ADMIN":
+        raise AppError(403, "FORBIDDEN", "You don't have access to this.")
+    return user
+
 @app.get("/drivers")
 def list_drivers(search: str = "", view: str = "all",
                  admin: User = Depends(admin_user), db: Session = Depends(get_db)):
