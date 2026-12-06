@@ -311,3 +311,87 @@ def get_trip_events(
         "count": len(events),
         "events": [event_json(event) for event in events]
     }
+from zoneinfo import ZoneInfo
+CAIRO = ZoneInfo("Africa/Cairo")
+
+
+def lvl(v):
+    return "LOW" if v < 40 else "MEDIUM" if v < 70 else "HIGH"
+
+
+@app.get("/dashboard/overview")
+def overview(admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    now = datetime.now(CAIRO)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = timedelta(days=1)
+    cid = admin.company_id
+
+    trips = db.query(Trip).join(User, Trip.driver_id == User.id).filter(User.company_id == cid)
+    events = (db.query(RiskEvent).join(Trip, RiskEvent.trip_id == Trip.id)
+              .join(User, Trip.driver_id == User.id).filter(User.company_id == cid))
+
+    def n_trips(a, b):
+        return trips.filter(Trip.start_time >= a, Trip.start_time < b).count()
+
+    def n_alerts(a, b):
+        return events.filter(RiskEvent.start_time >= a, RiskEvent.start_time < b).count()
+
+    def avg_risk(a, b):
+        v = (trips.with_entities(func.avg(Trip.risk_value))
+             .filter(Trip.status == "ENDED", Trip.start_time >= a, Trip.start_time < b).scalar())
+        return None if v is None else round(v)
+
+    total_drivers = db.query(User).filter(User.company_id == cid, User.role == "DRIVER").count()
+
+    trips_today = n_trips(today, today + day)
+    alerts_today = n_alerts(today, today + day)
+    avg_now = avg_risk(now - 7 * day, now) or 0
+    avg_prev = avg_risk(now - 14 * day, now - 7 * day)
+
+    monday = today - timedelta(days=today.weekday())
+    trend = []
+    for i in range(7, -1, -1):
+        start = monday - timedelta(weeks=i)
+        trend.append({"weekStart": start.date().isoformat(),
+                      "avgRiskScore": avg_risk(start, start + timedelta(weeks=1))})
+
+    since = today - 30 * day
+    rows = (db.query(User.id, User.name, func.avg(Trip.risk_value), func.count(Trip.id))
+            .join(Trip, Trip.driver_id == User.id)
+            .filter(User.company_id == cid, Trip.status == "ENDED", Trip.start_time >= since)
+            .group_by(User.id, User.name)
+            .order_by(func.avg(Trip.risk_value).desc()).limit(4).all())
+    top = []
+    for uid, name, avg, n in rows:
+        score = round(avg)
+        top.append({"id": str(uid), "name": name, "trips": n,
+                    "alerts": events.filter(Trip.driver_id == uid, RiskEvent.start_time >= since).count(),
+                    "riskScore": score, "riskLevel": lvl(score)})
+
+    recent = []
+    for ev, did, dname in (events.with_entities(RiskEvent, User.id, User.name)
+                           .order_by(RiskEvent.start_time.desc()).limit(5).all()):
+        recent.append({
+            "id": str(ev.id),
+            "time": ev.start_time.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "driverId": str(did), "driverName": dname,
+            "category": "PHONE_USE" if ev.type == "PHONE_USE" else "DROWSINESS",
+            "type": ev.type, "severity": ev.severity, "tripId": str(ev.trip_id)})
+
+    return {
+        "kpis": {
+            "tripsToday": {"value": trips_today,
+                           "changeVsSameDayLastWeek": trips_today - n_trips(today - 7 * day, today - 6 * day)},
+            "averageRisk": {"value": avg_now, "level": lvl(avg_now),
+                            "changeVsLastWeek": avg_now - avg_prev if avg_prev is not None else 0},
+            "alertsToday": {"value": alerts_today,
+                            "changeVsYesterday": alerts_today - n_alerts(today - day, today)},
+            "driversOnTheRoad": {"value": trips.filter(Trip.status == "IN_PROGRESS").count(),
+                                 "totalDrivers": total_drivers},
+        },
+        "riskTrend": trend,
+        "highRiskThreshold": 70,
+        "topRiskDrivers": top,
+        "recentAlerts": recent,
+        "setup": {"driversCount": total_drivers, "hasAnyTrip": trips.first() is not None},
+    }
