@@ -1,7 +1,11 @@
 import uuid
 from datetime import datetime, timezone
-from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey
+
+from sqlalchemy import (
+    Column, String, Boolean, DateTime, ForeignKey, Integer, Float
+)
 from sqlalchemy.dialects.postgresql import UUID
+
 from database import Base
 
 
@@ -25,7 +29,7 @@ class User(Base):
     name = Column(String, nullable=False)
     email = Column(String, unique=True, nullable=False, index=True)
     password_hash = Column(String, nullable=False)
-    role = Column(String, nullable=False)          # DRIVER أو ADMIN
+    role = Column(String, nullable=False)
     is_active = Column(Boolean, default=True)
     shift = Column(String, nullable=True)
     consent_given = Column(Boolean, default=False)
@@ -43,3 +47,30 @@ class PasswordResetToken(Base):
     token_hash = Column(String, nullable=False, index=True)
     expires_at = Column(DateTime(timezone=True), nullable=False)
     used_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class Trip(Base):
+    __tablename__ = "trips"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    client_trip_id = Column(String, unique=True, nullable=False)
+    driver_id = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    status = Column(String, nullable=False)
+    start_time = Column(DateTime(timezone=True), nullable=False)
+    end_time = Column(DateTime(timezone=True), nullable=True)
+    distance_km = Column(Float, nullable=True)
+    risk_value = Column(Integer, nullable=True)
+    risk_level = Column(String, nullable=True)
+    drowsy_count = Column(Integer, default=0)
+    phone_count = Column(Integer, default=0)
+
+
+class RiskEvent(Base):
+    __tablename__ = "risk_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    trip_id = Column(UUID(as_uuid=True), ForeignKey("trips.id"), nullable=False)
+    type = Column(String, nullable=False)
+    start_time = Column(DateTime(timezone=True), nullable=False)
+    duration_sec = Column(Float, nullable=True)
+    severity = Column(String, nullable=True)

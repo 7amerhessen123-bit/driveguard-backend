@@ -132,4 +132,30 @@ def current_user(creds: HTTPAuthorizationCredentials = Depends(bearer),
 
 @app.get("/me")
 def me(user: User = Depends(current_user), db: Session = Depends(get_db)):
-    return user_json(user, db)
+    return user_json(user, db)   
+
+class RegisterIn(BaseModel):
+    name: str = Field(min_length=1)
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=8)
+
+
+@app.post("/auth/register", status_code=201)
+def register(body: RegisterIn, db: Session = Depends(get_db)):
+    email = body.email.lower()
+
+    if db.query(User).filter(User.email == email).first():
+        raise AppError(409, "EMAIL_TAKEN", "This email already has an account.", "email")
+
+    user = User(
+        name=body.name,
+        email=email,
+        password_hash=hash_password(body.password),
+        role="DRIVER",
+        company_id=None,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+
+    return {"token": create_token(user), "user": user_json(user, db)}
