@@ -1,115 +1,94 @@
-import uuid
+import random
 from datetime import datetime, timedelta, timezone
 
 from database import SessionLocal
-from models import User, Trip, RiskEvent
+from models import Company, User, Trip, RiskEvent
+from security import hash_password
 
-DRIVER_ID = uuid.UUID("c4e40169-8a95-4a39-b46b-f866a70ac65e")
+random.seed(7)
+db = SessionLocal()
+cairo = timezone(timedelta(hours=2))
 
+if db.query(Trip).filter(Trip.client_trip_id.like("seed-%")).first():
+    print("trips already seeded")
+    raise SystemExit
 
-def seed_trips():
-    db = SessionLocal()
+company = db.query(Company).filter(Company.name == "Nile Fleet").first()
 
-    try:
-        driver = db.query(User).filter(
-            User.id == DRIVER_ID,
-            User.role == "DRIVER"
-        ).first()
+names = ["Youssef Ali", "Sara Mahmoud", "Karim Nabil", "Ahmed Hassan", "Nour El-Din",
+         "Laila Samir", "Hany Fawzy", "Mariam Fathy", "Tarek Adel", "Dina Kamal"]
 
-        if not driver:
-            raise Exception("Driver not found")
+drivers = []
+for i, name in enumerate(names):
+    email = f"driver{i + 1}@driveguard.test"
+    u = db.query(User).filter(User.email == email).first()
+    if not u:
+        u = User(company_id=company.id, name=name, email=email,
+                 password_hash=hash_password("Test@1234"), role="DRIVER",
+                 shift=random.choice(["MORNING", "EVENING", "NIGHT"]),
+                 consent_given=True, has_face_profile=True)
+        db.add(u)
+    drivers.append(u)
 
-        trip_data = [
-            {
-                "client_trip_id": "DEMO-TRIP-001",
-                "status": "COMPLETED",
-                "hours_ago": 72,
-                "distance_km": 125.5,
-                "risk_value": 25,
-                "risk_level": "LOW",
-                "drowsy_count": 1,
-                "phone_count": 0,
-            },
-            {
-                "client_trip_id": "DEMO-TRIP-002",
-                "status": "COMPLETED",
-                "hours_ago": 48,
-                "distance_km": 210.0,
-                "risk_value": 65,
-                "risk_level": "HIGH",
-                "drowsy_count": 4,
-                "phone_count": 2,
-            },
-            {
-                "client_trip_id": "DEMO-TRIP-003",
-                "status": "COMPLETED",
-                "hours_ago": 24,
-                "distance_km": 85.3,
-                "risk_value": 10,
-                "risk_level": "LOW",
-                "drowsy_count": 0,
-                "phone_count": 0,
-            },
-        ]
+omar = db.query(User).filter(User.email == "driver.ready@driveguard.test").first()
+if omar:
+    drivers.append(omar)
+db.commit()
 
-        for item in trip_data:
-
-            existing = db.query(Trip).filter(
-                Trip.client_trip_id == item["client_trip_id"]
-            ).first()
-
-            if existing:
-                print(f"Already exists: {item['client_trip_id']}")
-                continue
-
-            start = datetime.now(timezone.utc) - timedelta(
-                hours=item["hours_ago"]
-            )
-
-            trip = Trip(
-                client_trip_id=item["client_trip_id"],
-                driver_id=DRIVER_ID,
-                status=item["status"],
-                start_time=start,
-                end_time=start + timedelta(hours=2),
-                distance_km=item["distance_km"],
-                risk_value=item["risk_value"],
-                risk_level=item["risk_level"],
-                drowsy_count=item["drowsy_count"],
-                phone_count=item["phone_count"],
-            )
-
-            db.add(trip)
-            db.flush()
-
-            if item["drowsy_count"] > 0:
-                db.add(RiskEvent(
-                    trip_id=trip.id,
-                    type="DROWSINESS",
-                    start_time=start + timedelta(minutes=30),
-                    duration_sec=2.5,
-                    severity="HIGH",
-                ))
-
-            if item["phone_count"] > 0:
-                db.add(RiskEvent(
-                    trip_id=trip.id,
-                    type="PHONE_USAGE",
-                    start_time=start + timedelta(minutes=60),
-                    duration_sec=5.0,
-                    severity="MEDIUM",
-                ))
-
-        db.commit()
-        print("Demo trips added successfully!")
-
-    except Exception:
-        db.rollback()
-        raise
-
-    finally:
-        db.close()
+base = {d.id: random.randint(20, 80) for d in drivers}
+now = datetime.now(cairo)
+midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+minutes_since = int((now - midnight).total_seconds() / 60)
+n = 0
 
 
-if __name__ == "__main__":
-    seed_trips()
+def level(v):
+    return "LOW" if v < 40 else "MEDIUM" if v < 70 else "HIGH"
+
+
+def add_trip(driver, start, ended):
+    global n
+    n += 1
+    risk = max(5, min(95, int(random.gauss(base[driver.id], 12))))
+    drowsy = random.randint(0, 4) if risk > 30 else random.randint(0, 1)
+    phone = random.randint(0, 2) if risk > 40 else 0
+    minutes = random.randint(15, 70)
+    trip = Trip(
+        client_trip_id=f"seed-{n}", driver_id=driver.id,
+        status="ENDED" if ended else "IN_PROGRESS", start_time=start,
+        end_time=start + timedelta(minutes=minutes) if ended else None,
+        distance_km=round(minutes * 0.6, 1) if ended else None,
+        risk_value=risk if ended else None,
+        risk_level=level(risk) if ended else None,
+        drowsy_count=drowsy if ended else 0,
+        phone_count=phone if ended else 0,
+    )
+    db.add(trip)
+    db.flush()
+    if not ended:
+        return
+    kinds = ["EYE_CLOSURE"] * 2 + ["YAWN", "HEAD_NOD"]
+    types = [random.choice(kinds) for _ in range(drowsy)] + ["PHONE_USE"] * phone
+    for t in types:
+        db.add(RiskEvent(
+            trip_id=trip.id, type=t,
+            start_time=start + timedelta(minutes=random.randint(1, minutes - 1)),
+            duration_sec=round(random.uniform(1.5, 6), 1), severity=level(risk)))
+
+
+for week in range(8):
+    for d in drivers:
+        for _ in range(random.randint(2, 4)):
+            days_ago = week * 7 + random.randint(1, 6)
+            start = midnight - timedelta(days=days_ago) + timedelta(hours=random.randint(5, 20))
+            add_trip(d, start, True)
+
+for d in random.sample(drivers, 6):
+    start = midnight + timedelta(minutes=random.randint(0, max(1, minutes_since - 60)))
+    add_trip(d, start, True)
+
+for d in random.sample(drivers, 3):
+    add_trip(d, now - timedelta(minutes=random.randint(5, 30)), False)
+
+db.commit()
+print("trips seeded:", n)
