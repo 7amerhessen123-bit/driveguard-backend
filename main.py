@@ -1,7 +1,7 @@
 from fastapi import FastAPI, Depends, Header
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
-
+from fastapi import HTTPException
 from database import get_db
 from models import User, Company, Trip, RiskEvent
 from security import verify_password, create_token
@@ -139,7 +139,43 @@ class RegisterIn(BaseModel):
     email: str = Field(min_length=3)
     password: str = Field(min_length=8)
 
+@app.get("/drivers")
+def get_drivers(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(current_user)
+):
+    # Only admins can view the drivers list
+    if current_user.role != "ADMIN":
+        raise HTTPException(
+            status_code=403,
+            detail="Only admins can view drivers"
+        )
 
+    # Return empty list if admin has no company
+    if not current_user.company_id:
+        return {"drivers": []}
+
+    drivers = (
+        db.query(User)
+        .filter(
+            User.company_id == current_user.company_id,
+            User.role == "DRIVER"
+        )
+        .all()
+    )
+
+    return {
+        "drivers": [
+            {
+                "id": str(driver.id),
+                "name": driver.name,
+                "email": driver.email,
+                "shift": driver.shift,
+                "isActive": driver.is_active
+            }
+            for driver in drivers
+        ]
+    }
 @app.post("/auth/register", status_code=201)
 def register(body: RegisterIn, db: Session = Depends(get_db)):
     email = body.email.lower()
