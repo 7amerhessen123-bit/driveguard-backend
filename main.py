@@ -6,7 +6,8 @@ from database import get_db
 from models import User, Company, Trip, RiskEvent
 from security import verify_password, create_token
 from errors import AppError, register_handlers
-
+from sqlalchemy import func
+from models import User, Company, Trip, RiskEvent
 import os
 from datetime import datetime, timedelta, timezone
 from fastapi import BackgroundTasks
@@ -140,42 +141,42 @@ class RegisterIn(BaseModel):
     password: str = Field(min_length=8)
 
 @app.get("/drivers")
-def get_drivers(
-    db: Session = Depends(get_db),
-    current_user: User = Depends(current_user)
-):
-    # Only admins can view the drivers list
-    if current_user.role != "ADMIN":
-        raise HTTPException(
-            status_code=403,
-            detail="Only admins can view drivers"
-        )
+def list_drivers(search: str = "", view: str = "all",
+                 admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    since = datetime.now(timezone.utc) - timedelta(days=30)
 
-    # Return empty list if admin has no company
-    if not current_user.company_id:
-        return {"drivers": []}
+    q = db.query(User).filter(User.company_id == admin.company_id, User.role == "DRIVER")
+    if search:
+        q = q.filter(User.name.ilike(f"%{search}%"))
 
-    drivers = (
-        db.query(User)
-        .filter(
-            User.company_id == current_user.company_id,
-            User.role == "DRIVER"
-        )
-        .all()
-    )
+    result = []
+    for d in q.all():
+        trips = db.query(Trip).filter(Trip.driver_id == d.id, Trip.start_time >= since)
+        avg = db.query(func.avg(Trip.risk_value)).filter(
+            Trip.driver_id == d.id, Trip.status == "ENDED", Trip.start_time >= since).scalar()
+        alerts = db.query(RiskEvent).join(Trip, RiskEvent.trip_id == Trip.id).filter(
+            Trip.driver_id == d.id, Trip.start_time >= since).count()
+        last = db.query(func.max(Trip.start_time)).filter(Trip.driver_id == d.id).scalar()
 
-    return {
-        "drivers": [
-            {
-                "id": str(driver.id),
-                "name": driver.name,
-                "email": driver.email,
-                "shift": driver.shift,
-                "isActive": driver.is_active
-            }
-            for driver in drivers
-        ]
-    }
+        score = round(avg) if avg is not None else None
+        level = None if score is None else "LOW" if score < 40 else "MEDIUM" if score < 70 else "HIGH"
+
+        result.append({
+            "id": str(d.id), "name": d.name, "email": d.email, "shift": d.shift,
+            "inviteStatus": d.invite_status,
+            "lastTripTime": last.isoformat() if last else None,
+            "trips30d": trips.count(), "alerts30d": alerts,
+            "riskScore": score, "riskLevel": level,
+            "onTheRoad": trips.filter(Trip.status == "IN_PROGRESS").count() > 0,
+        })
+
+    if view == "high_risk":
+        result = [r for r in result if r["riskLevel"] == "HIGH"]
+    elif view == "on_road":
+        result = [r for r in result if r["onTheRoad"]]
+
+    result.sort(key=lambda r: r["riskScore"] if r["riskScore"] is not None else -1, reverse=True)
+    return {"drivers": result, "total": len(result)}
 @app.post("/auth/register", status_code=201)
 def register(body: RegisterIn, db: Session = Depends(get_db)):
     email = body.email.lower()
