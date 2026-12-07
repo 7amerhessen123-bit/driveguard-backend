@@ -11,15 +11,24 @@ def send_reset_email(to: str, link: str):
     password = os.getenv("SMTP_APP_PASSWORD")
 
     if not user or not password:
-        print("RESET LINK (email not configured):", link)
+        print("EMAIL ERROR: SMTP variables are missing")
         return
 
     msg = EmailMessage()
     msg["Subject"] = "Reset your Drive Guard password"
     msg["From"] = user
     msg["To"] = to
-    msg.set_content(f"Use this link to set a new password:\n{link}\n\nIt expires in 1 hour.")
+    msg.set_content(
+        f"Use this link to set a new password:\n{link}\n\n"
+        "It expires in 1 hour."
+    )
 
-    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-        server.login(user, password)
-        server.send_message(msg)
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+            server.login(user, password)
+            server.send_message(msg)
+
+        print("EMAIL SUCCESS: Reset email sent")
+
+    except Exception as e:
+        print("EMAIL ERROR:", type(e).__name__, str(e))
