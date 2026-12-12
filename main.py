@@ -395,3 +395,37 @@ def overview(admin: User = Depends(admin_user), db: Session = Depends(get_db)):
         "recentAlerts": recent,
         "setup": {"driversCount": total_drivers, "hasAnyTrip": trips.first() is not None},
     }
+
+@app.get("/alerts")
+def list_alerts(days: int = 30, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    """Alert history for the admin's company. The dashboard filters/paginates client-side."""
+    days = max(1, min(days, 90))
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+
+    rows = (db.query(RiskEvent, Trip, User)
+            .join(Trip, RiskEvent.trip_id == Trip.id)
+            .join(User, Trip.driver_id == User.id)
+            .filter(User.company_id == admin.company_id, RiskEvent.start_time >= since)
+            .order_by(RiskEvent.start_time.desc())
+            .all())
+
+    drivers = (db.query(User).filter(User.company_id == admin.company_id, User.role == "DRIVER")
+               .order_by(User.name).all())
+
+    return {
+        "today": now.isoformat(),
+        "count": len(rows),
+        "alerts": [{
+            "id": str(ev.id),
+            "at": ev.start_time.isoformat(),
+            "driverId": str(u.id),
+            "driverName": u.name,
+            "type": "PHONE_USE" if ev.type == "PHONE_USE" else "DROWSINESS",
+            "rawType": ev.type,
+            "severity": ev.severity,
+            "tripId": str(trip.id),
+            "clientTripId": trip.client_trip_id,
+        } for ev, trip, u in rows],
+        "drivers": [{"id": str(d.id), "name": d.name} for d in drivers],
+    }
