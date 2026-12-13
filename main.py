@@ -429,3 +429,110 @@ def list_alerts(days: int = 30, admin: User = Depends(admin_user), db: Session =
         } for ev, trip, u in rows],
         "drivers": [{"id": str(d.id), "name": d.name} for d in drivers],
     }
+
+# ==============================
+# ADD DRIVER + INVITE
+# ==============================
+import secrets
+from sqlalchemy import text
+from database import engine
+
+INVITE_BASE_URL = os.getenv("INVITE_BASE_URL", "https://driveguard.app/join")
+SHIFTS = ("MORNING", "EVENING", "NIGHT")
+CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+@app.on_event("startup")
+def add_invite_columns():
+    # The project has no migration tool, so new columns are added here (safe to run every start).
+    with engine.begin() as conn:
+        for col in ("phone", "vehicle", "plate", "invite_code"):
+            conn.execute(text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} VARCHAR"))
+        conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_users_invite_code ON users (invite_code)"))
+
+
+def new_invite_code(db: Session) -> str:
+    while True:
+        raw = "".join(secrets.choice(CODE_CHARS) for _ in range(6))
+        code = f"{raw[:4]}-{raw[4:]}"
+        if not db.query(User).filter(User.invite_code == code).first():
+            return code
+
+
+class DriverIn(BaseModel):
+    name: str = Field(min_length=1)
+    phone: str = Field(min_length=5)
+    vehicle: str = ""
+    plate: str = ""
+    shift: str = "MORNING"
+
+
+@app.post("/drivers", status_code=201)
+def add_driver(body: DriverIn, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    if body.shift not in SHIFTS:
+        raise AppError(422, "ERROR_VALIDATION", "Choose a valid shift.", "shift")
+
+    phone = body.phone.strip()
+    taken = db.query(User).filter(User.company_id == admin.company_id, User.phone == phone).first()
+    if taken:
+        raise AppError(409, "PHONE_TAKEN", "A driver with this mobile number already exists.", "phone")
+
+    code = new_invite_code(db)
+    driver = User(
+        company_id=admin.company_id,
+        name=body.name.strip(),
+        # Placeholder login: nobody can sign in with it until the driver accepts the invite.
+        email=f"pending-{code.lower()}@invite.driveguard.local",
+        password_hash=hash_password(secrets.token_urlsafe(24)),
+        role="DRIVER",
+        shift=body.shift,
+        phone=phone,
+        vehicle=body.vehicle.strip() or None,
+        plate=body.plate.strip() or None,
+        invite_status="INVITE_PENDING",
+        invite_code=code,
+        consent_given=False,
+    )
+
+    db.add(driver)
+    db.commit()
+    db.refresh(driver)
+
+    return {
+        "driver": {
+            "id": str(driver.id), "name": driver.name, "shift": driver.shift,
+            "phone": driver.phone, "vehicle": driver.vehicle, "plate": driver.plate,
+            "inviteStatus": driver.invite_status,
+        },
+        "inviteCode": code,
+        "inviteLink": f"{INVITE_BASE_URL}/{code}",
+    }
+
+
+class AcceptInviteIn(BaseModel):
+    code: str = Field(min_length=1)
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=8)
+
+
+@app.post("/auth/accept-invite")
+def accept_invite(body: AcceptInviteIn, db: Session = Depends(get_db)):
+    """Called by the driver's phone app with the code from the invite link."""
+    user = db.query(User).filter(
+        User.invite_code == body.code.strip().upper(),
+        User.invite_status == "INVITE_PENDING",
+    ).first()
+    if not user:
+        raise AppError(404, "INVITE_INVALID", "This invite link is not valid anymore.", "code")
+
+    email = body.email.lower()
+    if db.query(User).filter(User.email == email, User.id != user.id).first():
+        raise AppError(409, "EMAIL_TAKEN", "This email already has an account.", "email")
+
+    user.email = email
+    user.password_hash = hash_password(body.password)
+    user.invite_status = "ACTIVE"
+    user.invite_code = None
+    db.commit()
+    db.refresh(user)
+    return {"token": create_token(user), "user": user_json(user, db)}

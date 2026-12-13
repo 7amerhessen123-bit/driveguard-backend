@@ -36,6 +36,10 @@ class User(Base):
     consent_date = Column(DateTime(timezone=True), nullable=True)
     has_face_profile = Column(Boolean, default=False)
     invite_status = Column(String, default="ACTIVE")
+    phone = Column(String, nullable=True)
+    vehicle = Column(String, nullable=True)
+    plate = Column(String, nullable=True)
+    invite_code = Column(String, unique=True, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), default=now)
 
 
