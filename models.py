@@ -78,3 +78,32 @@ class RiskEvent(Base):
     start_time = Column(DateTime(timezone=True), nullable=False)
     duration_sec = Column(Float, nullable=True)
     severity = Column(String, nullable=True)
+
+class CompanySettings(Base):
+    """One row per company: detection thresholds + notification channels."""
+    __tablename__ = "company_settings"
+
+    company_id = Column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), primary_key=True)
+    drowsiness = Column(Boolean, nullable=False, default=True)
+    phone = Column(Boolean, nullable=False, default=True)
+    eyes_closed = Column(Float, nullable=False, default=2.0)
+    phone_moving = Column(Integer, nullable=False, default=3)
+    popup = Column(Boolean, nullable=False, default=True)
+    daily = Column(Boolean, nullable=False, default=True)
+    weekly = Column(Boolean, nullable=False, default=True)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
+
+
+class CompanySettings(Base):
+    """One row per company: detection thresholds + notification channels."""
+    __tablename__ = "company_settings"
+
+    company_id = Column(UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), primary_key=True)
+    drowsiness = Column(Boolean, nullable=False, default=True)
+    phone = Column(Boolean, nullable=False, default=True)
+    eyes_closed = Column(Float, nullable=False, default=2.0)
+    phone_moving = Column(Integer, nullable=False, default=3)
+    popup = Column(Boolean, nullable=False, default=True)
+    daily = Column(Boolean, nullable=False, default=True)
+    weekly = Column(Boolean, nullable=False, default=True)
+    updated_at = Column(DateTime(timezone=True), default=now, onupdate=now)
