@@ -536,3 +536,150 @@ def accept_invite(body: AcceptInviteIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
     return {"token": create_token(user), "user": user_json(user, db)}
+
+
+# ==============================
+# REPORTS
+# ==============================
+from typing import Optional
+
+
+def report_windows(period: str, date_str: Optional[str]):
+    """Returns (start, end, prev_start, prev_end) in Cairo time. end is exclusive."""
+    now = datetime.now(CAIRO)
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if period == "MONTH":
+        start = today.replace(day=1)
+        end = (start + timedelta(days=32)).replace(day=1)
+        prev_start = (start - timedelta(days=1)).replace(day=1)
+    elif period == "CUSTOM":
+        try:
+            picked = datetime.strptime(date_str or "", "%Y-%m-%d")
+        except ValueError:
+            raise AppError(400, "INVALID_DATE", "Choose a valid date.", "date")
+        start = picked.replace(tzinfo=CAIRO)
+        end = start + timedelta(days=1)
+        prev_start = start - timedelta(days=1)
+    else:  # WEEK: Monday to Sunday
+        start = today - timedelta(days=today.weekday())
+        end = start + timedelta(days=7)
+        prev_start = start - timedelta(days=7)
+
+    # If the period is still running, compare only the same elapsed time.
+    elapsed = max(min(now, end) - start, timedelta(0))
+    return start, end, prev_start, prev_start + elapsed
+
+
+def pct_change(now_value, prev_value):
+    if not prev_value:
+        return None
+    return round((now_value - prev_value) / prev_value * 100)
+
+
+@app.get("/reports")
+def get_report(period: str = "WEEK", date: Optional[str] = None,
+               admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    period = period.upper()
+    if period not in ("WEEK", "MONTH", "CUSTOM"):
+        period = "WEEK"
+    start, end, prev_start, prev_end = report_windows(period, date)
+    cid = admin.company_id
+
+    def load(a, b):
+        trips = (db.query(Trip).join(User, Trip.driver_id == User.id)
+                 .filter(User.company_id == cid, Trip.start_time >= a, Trip.start_time < b).all())
+        events = (db.query(RiskEvent, Trip.driver_id)
+                  .join(Trip, RiskEvent.trip_id == Trip.id)
+                  .join(User, Trip.driver_id == User.id)
+                  .filter(User.company_id == cid, RiskEvent.start_time >= a, RiskEvent.start_time < b).all())
+        return trips, events
+
+    def avg_risk(trips):
+        vals = [t.risk_value for t in trips if t.status == "ENDED" and t.risk_value is not None]
+        return round(sum(vals) / len(vals)) if vals else None
+
+    def totals(trips, events):
+        distance = round(sum(t.distance_km or 0 for t in trips), 1)
+        return {"trips": len(trips), "distance": distance,
+                "per100": round(len(events) / distance * 100, 2) if distance else 0,
+                "risk": avg_risk(trips)}
+
+    trips, events = load(start, end)
+    prev_trips, prev_events = load(prev_start, prev_end)
+    cur, prev = totals(trips, events), totals(prev_trips, prev_events)
+
+    is_drowsy = lambda ev: ev.type != "PHONE_USE"
+
+    by_day = {}
+    d = start
+    while d < end:
+        by_day[d.date()] = {"date": d.date().isoformat(), "drowsiness": 0, "phone": 0}
+        d += timedelta(days=1)
+    for ev, _ in events:
+        row = by_day.get(ev.start_time.astimezone(CAIRO).date())
+        if row:
+            row["drowsiness" if is_drowsy(ev) else "phone"] += 1
+
+    drowsy_total = sum(1 for ev, _ in events if is_drowsy(ev))
+
+    buckets = {}
+    for ev, _ in events:
+        if is_drowsy(ev):
+            h = ev.start_time.astimezone(CAIRO).hour // 2 * 2
+            buckets[h] = buckets.get(h, 0) + 1
+    peak = None
+    if buckets:
+        h = max(buckets, key=buckets.get)
+        peak = {"from": f"{h:02d}:00", "to": f"{h + 2:02d}:00",
+                "sharePct": round(buckets[h] / drowsy_total * 100)}
+
+    names = {u.id: u.name for u in db.query(User).filter(User.company_id == cid, User.role == "DRIVER").all()}
+
+    def driver_scores(ts):
+        acc = {}
+        for t in ts:
+            if t.status == "ENDED" and t.risk_value is not None:
+                acc.setdefault(t.driver_id, []).append(t.risk_value)
+        return {k: round(sum(v) / len(v)) for k, v in acc.items()}
+
+    now_scores, prev_scores = driver_scores(trips), driver_scores(prev_trips)
+    counts = {}
+    for ev, did in events:
+        c = counts.setdefault(did, {"drowsiness": 0, "phone": 0})
+        c["drowsiness" if is_drowsy(ev) else "phone"] += 1
+
+    coaching = []
+    for did, score in now_scores.items():
+        before = prev_scores.get(did)
+        delta = score - before if before is not None else None
+        if (delta is not None and delta > 0) or (delta is None and score >= 70):
+            c = counts.get(did, {"drowsiness": 0, "phone": 0})
+            coaching.append({
+                "id": str(did), "name": names.get(did, "Driver"), "score": score, "level": lvl(score),
+                "delta": delta,
+                "note": f"{c['drowsiness']} drowsiness and {c['phone']} phone alerts",
+                "_rank": delta if delta is not None else score,
+            })
+    coaching.sort(key=lambda r: r["_rank"], reverse=True)
+    for r in coaching:
+        r.pop("_rank")
+
+    return {
+        "period": period,
+        "from": start.date().isoformat(),
+        "to": (end - timedelta(days=1)).date().isoformat(),
+        "kpis": {
+            "trips": {"value": cur["trips"], "changePct": pct_change(cur["trips"], prev["trips"])},
+            "distanceKm": {"value": cur["distance"], "changePct": pct_change(cur["distance"], prev["distance"])},
+            "alertsPer100Km": {"value": cur["per100"], "changePct": pct_change(cur["per100"], prev["per100"])},
+            "fleetRisk": {"value": cur["risk"],
+                          "level": lvl(cur["risk"]) if cur["risk"] is not None else None,
+                          "change": cur["risk"] - prev["risk"]
+                          if cur["risk"] is not None and prev["risk"] is not None else None},
+        },
+        "alertsByDay": list(by_day.values()),
+        "alertsByType": {"drowsiness": drowsy_total, "phone": len(events) - drowsy_total},
+        "peakTime": peak,
+        "coaching": coaching[:3],
+    }
