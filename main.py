@@ -683,3 +683,81 @@ def get_report(period: str = "WEEK", date: Optional[str] = None,
         "peakTime": peak,
         "coaching": coaching[:3],
     }
+
+
+# ==============================
+# SETTINGS
+# ==============================
+from models import CompanySettings
+
+
+@app.on_event("startup")
+def create_settings_table():
+    # No migration tool in this project: create the new table on start (no-op if it exists).
+    CompanySettings.__table__.create(bind=engine, checkfirst=True)
+
+
+def settings_json(s: CompanySettings):
+    return {
+        "drowsiness": s.drowsiness,
+        "phone": s.phone,
+        "eyesClosed": s.eyes_closed,
+        "phoneMoving": s.phone_moving,
+        "popup": s.popup,
+        "daily": s.daily,
+        "weekly": s.weekly,
+    }
+
+
+def company_settings(db: Session, company_id) -> CompanySettings:
+    s = db.get(CompanySettings, company_id)
+    if s is None:
+        s = CompanySettings(company_id=company_id)
+        db.add(s)
+        try:
+            db.commit()
+        except Exception:  # two requests created it at the same time
+            db.rollback()
+            s = db.get(CompanySettings, company_id)
+        else:
+            db.refresh(s)
+    return s
+
+
+class SettingsIn(BaseModel):
+    # Every field is optional: each Settings page sends only its own fields.
+    drowsiness: Optional[bool] = None
+    phone: Optional[bool] = None
+    eyesClosed: Optional[float] = Field(default=None, ge=0.5, le=5)
+    phoneMoving: Optional[int] = Field(default=None, ge=1, le=10)
+    popup: Optional[bool] = None
+    daily: Optional[bool] = None
+    weekly: Optional[bool] = None
+
+
+SETTINGS_COLUMNS = {
+    "drowsiness": "drowsiness", "phone": "phone",
+    "eyesClosed": "eyes_closed", "phoneMoving": "phone_moving",
+    "popup": "popup", "daily": "daily", "weekly": "weekly",
+}
+
+
+@app.get("/settings")
+def get_settings(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if not user.company_id:
+        raise AppError(404, "NO_COMPANY", "This account is not linked to a company.")
+    return settings_json(company_settings(db, user.company_id))
+
+
+@app.patch("/settings")
+def update_settings(body: SettingsIn, admin: User = Depends(admin_user), db: Session = Depends(get_db)):
+    if not admin.company_id:
+        raise AppError(404, "NO_COMPANY", "This account is not linked to a company.")
+    s = company_settings(db, admin.company_id)
+    for api_name, column in SETTINGS_COLUMNS.items():
+        value = getattr(body, api_name)
+        if value is not None:
+            setattr(s, column, value)
+    db.commit()
+    db.refresh(s)
+    return settings_json(s)
