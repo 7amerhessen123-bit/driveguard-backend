@@ -437,7 +437,7 @@ import secrets
 from sqlalchemy import text
 from database import engine
 
-IINVITE_BASE_URL = (os.getenv("INVITE_BASE_URL") or f"{DASHBOARD_URL.rstrip('/')}/join").rstrip("/")
+INVITE_BASE_URL = (os.getenv("INVITE_BASE_URL") or f"{DASHBOARD_URL.rstrip('/')}/join").rstrip("/")
 SHIFTS = ("MORNING", "EVENING", "NIGHT")
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
