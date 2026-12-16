@@ -87,7 +87,7 @@ def forgot_password(body: ForgotIn, background: BackgroundTasks, db: Session = D
             expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
         ))
         db.commit()
-        link = f"{DASHBOARD_URL}/password-reset?token={raw}"
+        link = f"{DASHBOARD_URL}/reset-password?token={raw}"
         background.add_task(send_reset_email, user.email, link)
 
     return {"ok": True}
@@ -437,7 +437,7 @@ import secrets
 from sqlalchemy import text
 from database import engine
 
-INVITE_BASE_URL = os.getenv("INVITE_BASE_URL", "https://driveguard.app/join")
+IINVITE_BASE_URL = (os.getenv("INVITE_BASE_URL") or f"{DASHBOARD_URL.rstrip('/')}/join").rstrip("/")
 SHIFTS = ("MORNING", "EVENING", "NIGHT")
 CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
@@ -459,9 +459,37 @@ def new_invite_code(db: Session) -> str:
             return code
 
 
+from typing import Optional
+import re
+
+EGYPT_MOBILE = re.compile(r"^1[0125]\d{8}$")  # after the 0 / +20: 10, 11, 12 or 15 then 8 digits
+ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def normalize_egypt_phone(raw):
+    """Returns +20XXXXXXXXXX for a valid Egyptian mobile (010 / 011 / 012 / 015), otherwise None."""
+    digits = re.sub(r"[\s\-().]", "", (raw or "").translate(ARABIC_DIGITS))
+    if digits.startswith("+"):
+        digits = digits[1:]
+    elif digits.startswith("00"):
+        digits = digits[2:]
+    if digits.startswith("20"):
+        national = digits[2:]
+    elif digits.startswith("0"):
+        national = digits[1:]
+    else:
+        return None
+    return f"+20{national}" if EGYPT_MOBILE.match(national) else None
+
+
+def name_key(name):
+    """Same name whatever the spacing or letter case."""
+    return " ".join((name or "").split()).casefold()
+
+
 class DriverIn(BaseModel):
     name: str = Field(min_length=1)
-    phone: str = Field(min_length=5)
+    phone: str = Field(min_length=1)
     vehicle: str = ""
     plate: str = ""
     shift: str = "MORNING"
@@ -472,22 +500,44 @@ def add_driver(body: DriverIn, admin: User = Depends(admin_user), db: Session = 
     if body.shift not in SHIFTS:
         raise AppError(422, "ERROR_VALIDATION", "Choose a valid shift.", "shift")
 
-    phone = body.phone.strip()
-    taken = db.query(User).filter(User.company_id == admin.company_id, User.phone == phone).first()
-    if taken:
-        raise AppError(409, "PHONE_TAKEN", "A driver with this mobile number already exists.", "phone")
+    name = " ".join(body.name.split())
+    if not name:
+        raise AppError(422, "ERROR_VALIDATION", "Enter the driver name.", "name")
+
+    vehicle = body.vehicle.strip()
+    if len(vehicle) < 2:
+        raise AppError(422, "ERROR_VALIDATION", "Enter the vehicle type.", "vehicle")
+
+    phone = normalize_egypt_phone(body.phone)
+    if not phone:
+        raise AppError(
+            422, "INVALID_PHONE",
+            "Enter an Egyptian mobile number: 11 digits starting with 010, 011, 012 or 015.", "phone",
+        )
+
+    drivers = db.query(User).filter(User.company_id == admin.company_id, User.role == "DRIVER").all()
+    for other in drivers:
+        if normalize_egypt_phone(other.phone) == phone or (other.phone or "").strip() == phone:
+            raise AppError(409, "PHONE_TAKEN", "A driver with this mobile number already exists.", "phone")
+        if name_key(other.name) == name_key(name):
+            raise AppError(
+                409, "NAME_TAKEN",
+                f'A driver named "{name}" already exists. Add a third name (for example the family name) '
+                "so you can tell them apart.",
+                "name",
+            )
 
     code = new_invite_code(db)
     driver = User(
         company_id=admin.company_id,
-        name=body.name.strip(),
+        name=name,
         # Placeholder login: nobody can sign in with it until the driver accepts the invite.
         email=f"pending-{code.lower()}@invite.driveguard.local",
         password_hash=hash_password(secrets.token_urlsafe(24)),
         role="DRIVER",
         shift=body.shift,
         phone=phone,
-        vehicle=body.vehicle.strip() or None,
+        vehicle=vehicle,
         plate=body.plate.strip() or None,
         invite_status="INVITE_PENDING",
         invite_code=code,
@@ -509,6 +559,22 @@ def add_driver(body: DriverIn, admin: User = Depends(admin_user), db: Session = 
     }
 
 
+def pending_invite(db: Session, code: str):
+    return db.query(User).filter(
+        User.invite_code == (code or "").strip().upper(),
+        User.invite_status == "INVITE_PENDING",
+    ).first()
+
+
+@app.get("/invites/{code}")
+def get_invite(code: str, db: Session = Depends(get_db)):
+    """Public: the join page asks who the invite is for before showing the sign-up form."""
+    user = pending_invite(db, code)
+    if not user:
+        raise AppError(404, "INVITE_INVALID", "This invite link is not valid anymore.", "code")
+    return {"name": user.name}
+
+
 class AcceptInviteIn(BaseModel):
     code: str = Field(min_length=1)
     email: str = Field(min_length=3)
@@ -517,15 +583,14 @@ class AcceptInviteIn(BaseModel):
 
 @app.post("/auth/accept-invite")
 def accept_invite(body: AcceptInviteIn, db: Session = Depends(get_db)):
-    """Called by the driver's phone app with the code from the invite link."""
-    user = db.query(User).filter(
-        User.invite_code == body.code.strip().upper(),
-        User.invite_status == "INVITE_PENDING",
-    ).first()
+    """Called from the invite link (join page) or the driver's phone app."""
+    user = pending_invite(db, body.code)
     if not user:
         raise AppError(404, "INVITE_INVALID", "This invite link is not valid anymore.", "code")
 
-    email = body.email.lower()
+    email = body.email.strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", email):
+        raise AppError(422, "ERROR_VALIDATION", "Enter a valid email address.", "email")
     if db.query(User).filter(User.email == email, User.id != user.id).first():
         raise AppError(409, "EMAIL_TAKEN", "This email already has an account.", "email")
 
@@ -536,7 +601,6 @@ def accept_invite(body: AcceptInviteIn, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
     return {"token": create_token(user), "user": user_json(user, db)}
-
 
 # ==============================
 # REPORTS
